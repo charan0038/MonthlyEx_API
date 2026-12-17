@@ -1,14 +1,18 @@
 using System.Text;
 using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using MonthExpenses.Api.Data;
 using MonthExpenses.Api.Interfaces;
+using MonthExpenses.Api.Mcp;
 using MonthExpenses.Api.Repositories;
 using MonthExpenses.Api.Services;
 using Microsoft.OpenApi.Models;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 using Polly;
 
 EnsureNeonProxyRunning();
@@ -80,8 +84,21 @@ builder.Services.AddAuthentication(options =>
             return Task.CompletedTask;
         }
     };
+})
+.AddScheme<AuthenticationSchemeOptions, McpApiKeyAuthenticationHandler>(
+    McpApiKeyAuthenticationHandler.SchemeName,
+    _ => { });
+
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy("McpAccess", policy =>
+    {
+        policy.AddAuthenticationSchemes(
+            JwtBearerDefaults.AuthenticationScheme,
+            McpApiKeyAuthenticationHandler.SchemeName);
+        policy.RequireAuthenticatedUser();
+    });
 });
-builder.Services.AddAuthorization();
 
 // Add CORS to allow frontend clients to connect from anywhere
 builder.Services.AddCors(options =>
@@ -93,6 +110,23 @@ builder.Services.AddCors(options =>
               .AllowAnyHeader();
     });
 });
+
+// 3b. Register Model Context Protocol (MCP) Server over Streamable HTTP
+builder.Services.AddHttpClient();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<ExpenseMcpTools>();
+builder.Services
+    .AddMcpServer(options =>
+    {
+        options.ServerInfo = new Implementation
+        {
+            Name = "MonthExpenses.McpServer",
+            Version = "1.0.0"
+        };
+    })
+    .WithHttpTransport()
+    .WithToolsFromAssembly()
+    .AddAuthorizationFilters();
 
 // 4. Configure Rate Limiter (Auth & General API endpoints)
 builder.Services.AddRateLimiter(rateLimiterOptions =>
@@ -299,6 +333,9 @@ app.MapGet("/api/health", async (ExpenseDbContext db) =>
 }).AllowAnonymous();
 
 app.MapControllers();
+
+// 10. Map MCP Streamable HTTP endpoint (/mcp) protected by JWT or Static MCP API Key
+app.MapMcp("/mcp").RequireAuthorization("McpAccess");
 
 app.Run();
 
