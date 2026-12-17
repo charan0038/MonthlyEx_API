@@ -127,10 +127,15 @@ public sealed class AiAssistantController(
             {
                 logger.LogWarning("Gemini API returned {Status}: {Body}", (int)httpResp.StatusCode, rawJson);
                 var status = (int)httpResp.StatusCode;
-                return StatusCode(status == 400 || status == 401 || status == 403 ? 400 : 502, new
+                var errMsg = ExtractGeminiErrorMessage(rawJson) ?? "Failed to reach Gemini API.";
+                var isApiKeyError = status is 401 or 403 ||
+                                    rawJson.Contains("API_KEY_INVALID", StringComparison.OrdinalIgnoreCase) ||
+                                    errMsg.Contains("API key", StringComparison.OrdinalIgnoreCase);
+
+                return StatusCode(status is 400 or 401 or 403 ? 400 : 502, new
                 {
-                    requiresApiKey = status is 400 or 401 or 403,
-                    message = ExtractGeminiErrorMessage(rawJson) ?? "Failed to reach Gemini API."
+                    requiresApiKey = isApiKeyError,
+                    message = errMsg
                 });
             }
 
@@ -310,22 +315,27 @@ public sealed class AiAssistantController(
                 }
             }
 
-            var parametersSchema = new JsonObject
-            {
-                ["type"] = "OBJECT",
-                ["properties"] = properties
-            };
-            if (required.Count > 0)
-            {
-                parametersSchema["required"] = required;
-            }
-
-            declarations.Add(new JsonObject
+            var declaration = new JsonObject
             {
                 ["name"] = method.Name,
-                ["description"] = description,
-                ["parameters"] = parametersSchema
-            });
+                ["description"] = description
+            };
+
+            if (properties.Count > 0)
+            {
+                var parametersSchema = new JsonObject
+                {
+                    ["type"] = "OBJECT",
+                    ["properties"] = properties
+                };
+                if (required.Count > 0)
+                {
+                    parametersSchema["required"] = required;
+                }
+                declaration["parameters"] = parametersSchema;
+            }
+
+            declarations.Add(declaration);
         }
 
         return declarations;
