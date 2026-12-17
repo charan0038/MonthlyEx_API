@@ -53,14 +53,29 @@ public sealed class AiAssistantController(
             return BadRequest(new { message = "Voice command text cannot be empty." });
         }
 
+        var activeMonth = string.IsNullOrWhiteSpace(request.CurrentMonthYear)
+            ? DateTime.UtcNow.ToString("yyyy-MM")
+            : request.CurrentMonthYear.Trim();
+
         var apiKey = ResolveGeminiApiKey();
-        if (string.IsNullOrWhiteSpace(apiKey))
+        if (string.IsNullOrWhiteSpace(apiKey) || !apiKey.StartsWith("AIza", StringComparison.Ordinal))
         {
-            return BadRequest(new
+            try
             {
-                requiresApiKey = true,
-                message = "Gemini API key is required. Please enter your Gemini API key or set Gemini:ApiKey on the server."
-            });
+                var keyless = await KeylessVoiceCommandRouter.ExecuteAsync(mcpTools, request.Command, activeMonth);
+                return Ok(new
+                {
+                    reply = keyless.Reply,
+                    actionsExecuted = keyless.ActionsExecuted,
+                    dataChanged = keyless.DataChanged,
+                    categoriesChanged = keyless.CategoriesChanged,
+                    mode = "keyless-mcp"
+                });
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
         }
 
         var model = configuration["Gemini:Model"];
@@ -70,9 +85,6 @@ public sealed class AiAssistantController(
         }
 
         var todayUtc = DateTime.UtcNow.ToString("yyyy-MM-dd");
-        var activeMonth = string.IsNullOrWhiteSpace(request.CurrentMonthYear)
-            ? DateTime.UtcNow.ToString("yyyy-MM")
-            : request.CurrentMonthYear.Trim();
 
         var systemPrompt =
             $"You are Vessel Voice Assistant for an expense tracker app. Today's date (UTC) is {todayUtc}. " +
