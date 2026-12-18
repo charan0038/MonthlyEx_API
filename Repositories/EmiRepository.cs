@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using MonthExpenses.Api.Data;
 using MonthExpenses.Api.DTOs;
@@ -21,8 +22,10 @@ public class EmiRepository(ExpenseDbContext context) : IEmiRepository
         if (emis.Count == 0) return Enumerable.Empty<EmiDto>();
 
         var catIds = emis.Select(e => e.CategoryId).Distinct().ToList();
+        var categoryCounts = emis
+            .GroupBy(e => e.CategoryId)
+            .ToDictionary(g => g.Key, g => g.Count());
 
-        // Get all expense transactions belonging to these categories
         var allTxs = await _context.Transactions
             .Where(t => t.IsDeleted == 0 &&
                         (t.CreatedBy == userId || (userId == 1 && t.CreatedBy == 0)) &&
@@ -36,44 +39,9 @@ public class EmiRepository(ExpenseDbContext context) : IEmiRepository
 
         foreach (var emi in emis)
         {
-            var txsForEmi = allTxs.Where(t => t.CategoryId == emi.CategoryId).ToList();
-            var totalPaid = txsForEmi.Sum(t => t.Amount);
-            var remaining = Math.Max(0m, emi.TotalAmount - totalPaid);
-            var progress = emi.TotalAmount > 0m
-                ? Math.Min(100.0, Math.Round((double)(totalPaid / emi.TotalAmount) * 100, 1))
-                : 0.0;
-
-            var recent = txsForEmi.Take(5).Select(t => new EmiPaymentItemDto
-            {
-                TransactionId = t.Id,
-                Amount = t.Amount,
-                Date = t.Date,
-                Note = t.Note,
-                PaymentMethod = t.PaymentMethod
-            }).ToList();
-
-            result.Add(new EmiDto
-            {
-                Id = emi.Id,
-                Name = emi.Name,
-                TotalAmount = emi.TotalAmount,
-                MonthlyAmount = emi.MonthlyAmount,
-                CategoryId = emi.CategoryId,
-                CategoryName = emi.Category?.Name ?? "EMI",
-                CategoryIcon = emi.Category?.IconName ?? "CreditCard",
-                CategoryColor = emi.Category?.Color ?? "#6366f1",
-                StartDate = emi.StartDate,
-                DueDay = emi.DueDay,
-                TotalTenorMonths = emi.TotalTenorMonths,
-                Notes = emi.Notes,
-                TotalPaid = totalPaid,
-                RemainingAmount = remaining,
-                ProgressPercentage = progress,
-                PaymentsCount = txsForEmi.Count,
-                IsCompleted = remaining <= 0m,
-                CreatedDate = emi.CreatedDate,
-                RecentPayments = recent
-            });
+            var isSharedCategory = categoryCounts.GetValueOrDefault(emi.CategoryId, 1) > 1;
+            var txsForEmi = FilterTransactionsForEmi(emi, allTxs, isSharedCategory);
+            result.Add(BuildEmiDto(emi, txsForEmi, takeRecentOnly: true));
         }
 
         // Return active first, then completed
@@ -88,6 +56,11 @@ public class EmiRepository(ExpenseDbContext context) : IEmiRepository
 
         if (emi == null) return null;
 
+        var siblingCount = await _context.Emis
+            .CountAsync(e => e.IsDeleted == 0 &&
+                             (e.UserId == userId || (userId == 1 && e.CreatedBy == 0)) &&
+                             e.CategoryId == emi.CategoryId);
+
         var txs = await _context.Transactions
             .Where(t => t.IsDeleted == 0 &&
                         (t.CreatedBy == userId || (userId == 1 && t.CreatedBy == 0)) &&
@@ -97,41 +70,8 @@ public class EmiRepository(ExpenseDbContext context) : IEmiRepository
             .ThenByDescending(t => t.CreatedAt)
             .ToListAsync();
 
-        var totalPaid = txs.Sum(t => t.Amount);
-        var remaining = Math.Max(0m, emi.TotalAmount - totalPaid);
-        var progress = emi.TotalAmount > 0m
-            ? Math.Min(100.0, Math.Round((double)(totalPaid / emi.TotalAmount) * 100, 1))
-            : 0.0;
-
-        return new EmiDto
-        {
-            Id = emi.Id,
-            Name = emi.Name,
-            TotalAmount = emi.TotalAmount,
-            MonthlyAmount = emi.MonthlyAmount,
-            CategoryId = emi.CategoryId,
-            CategoryName = emi.Category?.Name ?? "EMI",
-            CategoryIcon = emi.Category?.IconName ?? "CreditCard",
-            CategoryColor = emi.Category?.Color ?? "#6366f1",
-            StartDate = emi.StartDate,
-            DueDay = emi.DueDay,
-            TotalTenorMonths = emi.TotalTenorMonths,
-            Notes = emi.Notes,
-            TotalPaid = totalPaid,
-            RemainingAmount = remaining,
-            ProgressPercentage = progress,
-            PaymentsCount = txs.Count,
-            IsCompleted = remaining <= 0m,
-            CreatedDate = emi.CreatedDate,
-            RecentPayments = txs.Select(t => new EmiPaymentItemDto
-            {
-                TransactionId = t.Id,
-                Amount = t.Amount,
-                Date = t.Date,
-                Note = t.Note,
-                PaymentMethod = t.PaymentMethod
-            }).ToList()
-        };
+        var txsForEmi = FilterTransactionsForEmi(emi, txs, siblingCount > 1);
+        return BuildEmiDto(emi, txsForEmi, takeRecentOnly: false);
     }
 
     public async Task<EmiLoan> CreateEmiAsync(EmiLoan emi)
@@ -197,5 +137,100 @@ public class EmiRepository(ExpenseDbContext context) : IEmiRepository
             })
             .ToListAsync();
     }
-}
 
+    private static List<Transaction> FilterTransactionsForEmi(
+        EmiLoan emi,
+        IEnumerable<Transaction> candidates,
+        bool isSharedCategory)
+    {
+        var startDate = ParseDate(emi.StartDate);
+        var categoryName = emi.Category?.Name ?? string.Empty;
+        var isGeneralDefaultCategory = (emi.Category?.IsDefault ?? false) &&
+            !categoryName.Equals("Due", StringComparison.OrdinalIgnoreCase);
+
+        // Require explicit note/subcategory match when linked to a general category (like Shopping/Food)
+        // or when multiple commitments share one category, so unrelated expenses never count as due payments.
+        var requireExplicitDueMatch = isSharedCategory || isGeneralDefaultCategory;
+
+        return candidates.Where(t =>
+        {
+            if (t.CategoryId != emi.CategoryId)
+            {
+                return false;
+            }
+
+            if (startDate.HasValue)
+            {
+                var txDate = ParseDate(t.Date);
+                if (txDate.HasValue && txDate.Value < startDate.Value)
+                {
+                    return false;
+                }
+            }
+
+            if (requireExplicitDueMatch)
+            {
+                var note = t.Note ?? string.Empty;
+                var sub = t.Subcategory ?? string.Empty;
+                return note.Contains(emi.Name, StringComparison.OrdinalIgnoreCase) ||
+                       sub.Contains(emi.Name, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return true;
+        }).ToList();
+    }
+
+    private static EmiDto BuildEmiDto(EmiLoan emi, List<Transaction> txsForEmi, bool takeRecentOnly)
+    {
+        var totalPaid = txsForEmi.Sum(t => t.Amount);
+        var remaining = Math.Max(0m, emi.TotalAmount - totalPaid);
+        var progress = emi.TotalAmount > 0m
+            ? Math.Min(100.0, Math.Round((double)(totalPaid / emi.TotalAmount) * 100, 1))
+            : 0.0;
+
+        var paymentItems = (takeRecentOnly ? txsForEmi.Take(5) : txsForEmi).Select(t => new EmiPaymentItemDto
+        {
+            TransactionId = t.Id,
+            Amount = t.Amount,
+            Date = t.Date,
+            Note = t.Note,
+            PaymentMethod = t.PaymentMethod
+        }).ToList();
+
+        return new EmiDto
+        {
+            Id = emi.Id,
+            Name = emi.Name,
+            TotalAmount = emi.TotalAmount,
+            MonthlyAmount = emi.MonthlyAmount,
+            CategoryId = emi.CategoryId,
+            CategoryName = emi.Category?.Name ?? "EMI",
+            CategoryIcon = emi.Category?.IconName ?? "CreditCard",
+            CategoryColor = emi.Category?.Color ?? "#6366f1",
+            StartDate = emi.StartDate,
+            DueDay = emi.DueDay,
+            TotalTenorMonths = emi.TotalTenorMonths,
+            Notes = emi.Notes,
+            TotalPaid = totalPaid,
+            RemainingAmount = remaining,
+            ProgressPercentage = progress,
+            PaymentsCount = txsForEmi.Count,
+            IsCompleted = remaining <= 0m,
+            CreatedDate = emi.CreatedDate,
+            RecentPayments = paymentItems
+        };
+    }
+
+    private static DateTime? ParseDate(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string[] formats = ["yyyy-MM-dd", "dd-MM-yyyy", "MM/dd/yyyy"];
+        if (DateTime.TryParseExact(raw.Trim(), formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var exact))
+        {
+            return exact.Date;
+        }
+        return DateTime.TryParse(raw.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var fallback)
+            ? fallback.Date
+            : null;
+    }
+}

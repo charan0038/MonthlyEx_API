@@ -172,8 +172,7 @@ public class EmisController(IEmiRepository emiRepository, ICategoryRepository ca
         var emi = await _emiRepository.GetEmiByIdAsync(id, userId.Value);
         if (emi == null) return NotFound(new { message = "EMI record not found." });
 
-        var history = await _emiRepository.GetEmiPaymentHistoryAsync(emi.CategoryId, userId.Value);
-        return Ok(history);
+        return Ok(emi.RecentPayments);
     }
 }
 
