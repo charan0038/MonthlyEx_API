@@ -30,9 +30,9 @@ public class NeonKeepAliveService : BackgroundService
         // Read keep-alive settings from configuration with sensible defaults
         var isEnabled = _configuration.GetValue("Neon:KeepAlive:Enabled", true);
         var intervalMinutes = Math.Max(1, _configuration.GetValue("Neon:KeepAlive:IntervalMinutes", 4));
-        var activeWindowOnly = _configuration.GetValue("Neon:KeepAlive:ActiveWindowOnly", true);
-        var startHourUtc = _configuration.GetValue("Neon:KeepAlive:StartHourUtc", 0);  // ~05:30 AM IST
-        var endHourUtc = _configuration.GetValue("Neon:KeepAlive:EndHourUtc", 18);     // ~11:30 PM IST
+        var activeWindowOnly = _configuration.GetValue("Neon:KeepAlive:ActiveWindowOnly", false);
+        var startHourUtc = _configuration.GetValue("Neon:KeepAlive:StartHourUtc", 0);
+        var endHourUtc = _configuration.GetValue("Neon:KeepAlive:EndHourUtc", 23);
 
         if (!isEnabled)
         {
