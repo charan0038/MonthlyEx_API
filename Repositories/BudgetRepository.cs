@@ -204,13 +204,14 @@ public class BudgetRepository(ExpenseDbContext context) : IBudgetRepository
             .Where(t => t.IsDeleted == 0 && t.Date.StartsWith(monthYear) && (t.CreatedBy == userId || (userId == 1 && t.CreatedBy == 0)))
             .ToListAsync();
 
-        // Calculate real income and real expenses (do NOT treat balance transfers to next month as expenses!)
+        // Include all non-deleted transactions (including Cash Checkout and Rollover transfer-out)
+        // so settled/transferred amounts are subtracted from the current month's remaining balance.
         var totalIncome = monthTxs.Where(t => t.Type == "income").Sum(t => t.Amount);
-        var totalExpense = monthTxs.Where(t => t.Type == "expense" && !(t.Note != null && t.Note.StartsWith("Transferred to ") && t.Note.EndsWith(" Opening Balance"))).Sum(t => t.Amount);
+        var totalExpense = monthTxs.Where(t => t.Type == "expense").Sum(t => t.Amount);
         var netBalance = totalIncome - totalExpense;
 
         decimal amountToRollover = amount ?? netBalance;
-        if (amountToRollover <= 0)
+        if (netBalance <= 0 || amountToRollover <= 0)
         {
             return new RolloverBalanceResult
             {
@@ -219,15 +220,55 @@ public class BudgetRepository(ExpenseDbContext context) : IBudgetRepository
             };
         }
 
-        // Soft-delete any legacy rollover transfer-out expense transactions in the current month so expenses stay pure
-        var legacyTransferOuts = monthTxs.Where(t => t.Type == "expense" && t.Note != null && t.Note.StartsWith("Transferred to ") && t.Note.EndsWith(" Opening Balance")).ToList();
-        if (legacyTransferOuts.Count > 0)
+        // 1. Current month: Transfer-out expense deduction
+        var expenseCat = await _context.Categories.FirstOrDefaultAsync(c =>
+            c.IsDeleted == 0 &&
+            c.Type == "expense" &&
+            c.Name.ToLower() == "other" &&
+            (c.IsDefault || c.CreatedBy == userId || c.UserId == userId)) ??
+            await _context.Categories.FirstOrDefaultAsync(c => c.IsDeleted == 0 && c.Type == "expense") ??
+            await _context.Categories.FirstOrDefaultAsync(c => c.IsDeleted == 0);
+
+        if (expenseCat == null)
         {
-            foreach (var ltx in legacyTransferOuts)
+            return new RolloverBalanceResult
             {
-                ltx.IsDeleted = 1;
-                ltx.UpdatedDate = DateTime.UtcNow;
-            }
+                Success = false,
+                Message = "Expense category could not be found."
+            };
+        }
+
+        var transferNote = $"Transferred to {nextMonthKey} Opening Balance";
+        var existingTransferOut = monthTxs.FirstOrDefault(t =>
+            t.Type == "expense" &&
+            t.Note == transferNote);
+
+        Transaction transferOutTx;
+        if (existingTransferOut != null)
+        {
+            existingTransferOut.Amount += amountToRollover;
+            existingTransferOut.UpdatedBy = userId;
+            existingTransferOut.UpdatedDate = DateTime.UtcNow;
+            transferOutTx = existingTransferOut;
+        }
+        else
+        {
+            transferOutTx = new Transaction
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Type = "expense",
+                Amount = amountToRollover,
+                CategoryId = expenseCat.Id,
+                Date = DateTime.UtcNow.ToString("yyyy-MM-dd").StartsWith(monthYear)
+                    ? DateTime.UtcNow.ToString("yyyy-MM-dd")
+                    : $"{monthYear}-28",
+                Note = transferNote,
+                PaymentMethod = "Transfer",
+                CreatedBy = userId,
+                CreatedDate = DateTime.UtcNow,
+                IsDeleted = 0
+            };
+            _context.Transactions.Add(transferOutTx);
         }
 
         // 2. Next month: Opening Balance Income
@@ -258,7 +299,7 @@ public class BudgetRepository(ExpenseDbContext context) : IBudgetRepository
         Transaction openingIncomeTx;
         if (existingOpeningTx != null)
         {
-            existingOpeningTx.Amount = amountToRollover;
+            existingOpeningTx.Amount = transferOutTx.Amount;
             existingOpeningTx.UpdatedBy = userId;
             existingOpeningTx.UpdatedDate = DateTime.UtcNow;
             openingIncomeTx = existingOpeningTx;
@@ -269,7 +310,7 @@ public class BudgetRepository(ExpenseDbContext context) : IBudgetRepository
             {
                 Id = Guid.NewGuid().ToString("N"),
                 Type = "income",
-                Amount = amountToRollover,
+                Amount = transferOutTx.Amount,
                 CategoryId = incomeCat.Id,
                 Date = $"{nextMonthKey}-01",
                 Note = $"Opening Balance from {monthYear}",
@@ -289,7 +330,7 @@ public class BudgetRepository(ExpenseDbContext context) : IBudgetRepository
             Message = $"Successfully transferred ₹{amountToRollover:N0} to {nextMonthKey} as opening balance income.",
             Amount = amountToRollover,
             NextMonth = nextMonthKey,
-            TransferOutTx = null,
+            TransferOutTx = transferOutTx,
             OpeningIncomeTx = openingIncomeTx
         };
     }

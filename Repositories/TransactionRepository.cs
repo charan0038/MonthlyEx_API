@@ -264,24 +264,8 @@ public class TransactionRepository(ExpenseDbContext context) : ITransactionRepos
             }
         }
 
-        // Purge legacy rollover transfer-out transactions so they NEVER count as user expenses
-        var legacyRolloverTxs = currentTxs.Where(t => t.Type == "expense" && t.Note != null &&
-            t.Note.StartsWith("Transferred to ") && t.Note.EndsWith(" Opening Balance")).ToList();
-        if (legacyRolloverTxs.Count > 0)
-        {
-            foreach (var rt in legacyRolloverTxs)
-            {
-                rt.IsDeleted = 1;
-                rt.UpdatedBy = userId;
-                rt.UpdatedDate = DateTime.UtcNow;
-            }
-            await _context.SaveChangesAsync();
-            currentTxs.RemoveAll(t => legacyRolloverTxs.Contains(t));
-        }
-
-        // Exclude cash checkout transactions so they NEVER count as user expenses or reduce monthly net balance!
-        currentTxs.RemoveAll(t => t.Type == "expense" && t.Note != null &&
-            (t.Note.ToLower().Contains("cash checkout") || t.Note.ToLower().Contains("checkout")));
+        // Cash Checkout and Rollover transfer-out transactions must remain as active expenses
+        // so they subtract from the current month's remaining balance and budget.
 
         var totalIncome = currentTxs.Where(t => t.Type == "income").Sum(t => t.Amount);
         var totalExpense = currentTxs.Where(t => t.Type == "expense").Sum(t => t.Amount);
@@ -418,17 +402,9 @@ public class TransactionRepository(ExpenseDbContext context) : ITransactionRepos
             .OrderBy(t => t.Date)
             .ToListAsync();
 
-        // Exclude legacy rollover transfer-out transactions so they never inflate yearly expenses
-        yearTxs.RemoveAll(t => t.Type == "expense" && t.Note != null &&
-            (t.Note.StartsWith("Transferred to ") && t.Note.EndsWith(" Opening Balance")));
-
         // Exclude any transactions explicitly categorized under 'Transfer' or 'Transfers'
         yearTxs.RemoveAll(t => t.Category != null && 
             (t.Category.Name.ToLower() == "transfer" || t.Category.Name.ToLower() == "transfers"));
-
-        // Exclude cash checkout transactions so they NEVER count as user expenses or reduce yearly savings!
-        yearTxs.RemoveAll(t => t.Type == "expense" && t.Note != null && 
-            (t.Note.ToLower().Contains("cash checkout") || t.Note.ToLower().Contains("checkout")));
 
         var yearBudgets = await _context.Budgets
             .Where(b => b.IsDeleted == 0 && b.MonthYear.StartsWith(yearPrefix) && (b.CreatedBy == userId || (userId == 1 && b.CreatedBy == 0)))
