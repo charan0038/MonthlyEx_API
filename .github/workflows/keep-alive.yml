@@ -2,18 +2,58 @@ name: Keep Render Backend & Neon DB Awake 24/7
 
 on:
   schedule:
-    # Ping every 5 minutes at off-peak minutes (:02, :07, :12...) well under Render's 15-min sleep threshold
-    - cron: '2-59/5 * * * *'
+    # Note: GitHub Actions throttles 5-minute crons on shared runners (runs may be delayed by hours).
+    # Keep cron here for backup pings, and pair with cron-job.org / UptimeRobot (every 5-10 min) for true 24/7 uptime.
+    - cron: '*/10 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: keep-alive-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   keep-alive:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - name: Ping MonthExpenses API Health Endpoint
+        env:
+          HEALTH_URL: ${{ secrets.RENDER_HEALTH_URL || 'https://monthlyex-api.onrender.com/api/health' }}
         run: |
-          echo "Pinging https://monthlyex-api.onrender.com/api/health at $(date -u)"
-          curl -fsS --retry 2 --retry-delay 5 --max-time 60 https://monthlyex-api.onrender.com/api/health
-          echo ""
-          echo "Health check succeeded!"
+          set -u
+          MAX_ATTEMPTS=8
+          SLEEP_SECONDS=15
+
+          echo "Starting health check for $HEALTH_URL at $(date -u)"
+
+          for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do
+            echo "--- Attempt $attempt/$MAX_ATTEMPTS ($(date -u)) ---"
+
+            CURL_EXIT=0
+            HTTP_CODE=$(curl -sS \
+              --connect-timeout 15 \
+              --max-time 45 \
+              -A "MonthExpenses-KeepAlive/1.0" \
+              -H "Accept: application/json" \
+              -o /tmp/health_body.txt \
+              -w "%{http_code}" \
+              "$HEALTH_URL") || CURL_EXIT=$?
+
+            BODY=$(cat /tmp/health_body.txt 2>/dev/null || true)
+
+            if [ "$CURL_EXIT" -eq 0 ] && [ "$HTTP_CODE" = "200" ]; then
+              echo "Health check succeeded (HTTP 200): $BODY"
+              exit 0
+            fi
+
+            echo "Attempt $attempt returned curl_exit=$CURL_EXIT http_code=${HTTP_CODE:-none}"
+            echo "Response snippet: ${BODY:0:300}"
+
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Waiting ${SLEEP_SECONDS}s for Render/Neon cold start before retry..."
+              sleep "$SLEEP_SECONDS"
+            fi
+          done
+
+          echo "Health check failed after $MAX_ATTEMPTS attempts."
+          exit 1
